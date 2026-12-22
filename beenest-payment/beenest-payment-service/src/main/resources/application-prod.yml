@@ -45,7 +45,7 @@ spring:
   datasource:
     url: ${PAYMENT_DB_URL:jdbc:postgresql://172.16.69.23:5432/beenest?currentSchema=beenest_payment}
     username: ${PAYMENT_DB_USER:postgres}
-    password: ENC(6hWkQT9F38bJ3+1F9Wf+hF/ll6Vgz+E9bQgGYvQQxsdqjHOfSz/cBdOTzCXJ3AD8)
+    password: ${PAYMENT_DB_PASSWORD:}
     driver-class-name: org.postgresql.Driver
     type: com.alibaba.druid.pool.DruidDataSource
     druid:
@@ -59,12 +59,12 @@ spring:
     redis:
       host: ${SPRING_DATA_REDIS_HOST:localhost}
       port: ${SPRING_DATA_REDIS_PORT:6379}
-      password: ENC(OcZCGQWaqFnH4Geb90Fsaz7Sp/7CvNhL7x396Q+DAYAmXhctQymT+BDvoou41qwVU0qZnwOHD3ERRN9xnu6iKw==)
+      password: ${SPRING_DATA_REDIS_PASSWORD:}
   rabbitmq:
     host: ${RABBITMQ_HOST:localhost}
     port: ${RABBITMQ_PORT:5672}
     username: ${RABBITMQ_USER:guest}
-    password: ENC(S8SBrfbfI+IOmF1mNDogY0njndh2dTNXqyj8X3W4X1GnANK6frSYe4T8bjycKx/qEbmBYJa7B349UjrhFkK0OQ==)
+    password: ${RABBITMQ_PASSWORD:}
     publisher-confirm-type: correlated
     publisher-returns: true
     listener:
@@ -211,7 +211,7 @@ withdraw:
 logging:
   level:
     club.beenest.payment: INFO
-    club.beenest.payment.mapper: DEBUG
+    club.beenest.payment.mapper: INFO
 
 # Swagger
 springdoc:
