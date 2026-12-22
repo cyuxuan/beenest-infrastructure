@@ -15,6 +15,10 @@ server:
   port: ${SERVER_PORT:8082}
 
 spring:
+  task:
+    scheduling:
+      pool:
+        size: 6
   security:
     oauth2:
       resourceserver:
@@ -65,12 +69,12 @@ spring:
     redis:
       host: ${SPRING_DATA_REDIS_HOST:localhost}
       port: ${SPRING_DATA_REDIS_PORT:6379}
-      password: ENC(OcZCGQWaqFnH4Geb90Fsaz7Sp/7CvNhL7x396Q+DAYAmXhctQymT+BDvoou41qwVU0qZnwOHD3ERRN9xnu6iKw==)
+      password: ENC(rm46SlxRz8y3xLIgkp02AA66GAjL1Emkn9GKRd43Lqy70Trl3hMtCORZYBA9wEwU)
   rabbitmq:
     host: ${RABBITMQ_HOST:localhost}
     port: ${RABBITMQ_PORT:5672}
     username: ${RABBITMQ_USER:guest}
-    password: ENC(S8SBrfbfI+IOmF1mNDogY0njndh2dTNXqyj8X3W4X1GnANK6frSYe4T8bjycKx/qEbmBYJa7B349UjrhFkK0OQ==)
+    password: ENC(eAtA18h1Ji4Q6S6FO+ER8Z6MmdIdxZGyhhktUYFGkE0pc0IJ8W+F1M2JLdA6jbNW)
     publisher-confirm-type: correlated
     publisher-returns: true
     listener:

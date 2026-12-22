@@ -1,1 +1,0 @@
-org.springframework.boot.env.EnvironmentPostProcessor=org.apereo.cas.beenest.client.resource.ResourceServerStarterEnvironmentPostProcessor
