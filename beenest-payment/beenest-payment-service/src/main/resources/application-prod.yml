@@ -1,49 +1,223 @@
 # ============================================================
-# Payment 生产环境配置
-# 仅覆盖生产环境差异化项（基础设施地址、环境开关）。
-# 敏感值全部通过环境变量注入，不提供默认值。
-# 业务配置 → application-secret.yml
-# 框架配置 → application.yml
+# Payment 主配置（Nacos）
+# 敏感值已使用 jasypt (PBEWITHHMACSHA512ANDAES_256) 加密
+# 解密密钥通过环境变量 JASYPT_ENCRYPTOR_PASSWORD 注入
 # ============================================================
 
+# Jasypt 配置
+jasypt:
+  encryptor:
+    algorithm: PBEWITHHMACSHA512ANDAES_256
+    iv-generator-classname: org.jasypt.iv.RandomIvGenerator
+    password: ${JASYPT_ENCRYPTOR_PASSWORD:}
+
+server:
+  port: ${SERVER_PORT:8082}
+
 spring:
+  cloud:
+    nacos:
+      discovery:
+        server-addr: ${NACOS_ADDR:172.16.69.22:8848}
+        namespace: ${NACOS_NAMESPACE:}
+        group: DEFAULT_GROUP
+        enabled: ${NACOS_ENABLED:true}
+        # 指定网卡，避免多网卡环境下注册错误的 IP
+        network-interface: ${NETWORK_INTERFACE:}
+        # 直接指定注册 IP（优先级最高，解决 IPv6 地址注册问题）
+        ip: 172.30.65.3
+        # 强制使用 IPv4 注册，避免注册 IPv6 地址导致服务间调用失败
+        ip-type: IPv4
+    inetutils:
+      # 优先使用 IPv4 网段（匹配 10.88.x.x 等 WireGuard/内网地址）
+      preferred-networks: 10.,172.,192.168.,127.
+      # 忽略 macOS 虚拟网卡和 VPN 隧道（wt0 是 WireGuard 业务网卡，不能忽略）
+      ignored-interfaces: utun.,awdl.,bridge.,llw.,anpi.,lo0
+    sentinel:
+      enabled: false
+      transport:
+        dashboard: ${SENTINEL_DASHBOARD:172.16.69.22:8080}
+        port: ${SENTINEL_PORT:8720}
+      eager: false
+    openfeign:
+      sentinel:
+        enabled: false
   datasource:
-    url: ${PAYMENT_DB_URL}
-    username: ${PAYMENT_DB_USER}
-    password: ${PAYMENT_DB_PASSWORD}
+    url: ${PAYMENT_DB_URL:jdbc:postgresql://172.16.69.23:5432/beenest?currentSchema=beenest_payment}
+    username: ${PAYMENT_DB_USER:postgres}
+    password: ENC(6hWkQT9F38bJ3+1F9Wf+hF/ll6Vgz+E9bQgGYvQQxsdqjHOfSz/cBdOTzCXJ3AD8)
+    driver-class-name: org.postgresql.Driver
+    type: com.alibaba.druid.pool.DruidDataSource
+    druid:
+      initial-size: 5
+      min-idle: 5
+      max-active: 20
+      max-wait: 60000
+  cache:
+    type: redis
   data:
     redis:
-      host: ${SPRING_DATA_REDIS_HOST}
-      port: ${SPRING_DATA_REDIS_PORT}
-      password: ${SPRING_DATA_REDIS_PASSWORD}
+      host: ${SPRING_DATA_REDIS_HOST:localhost}
+      port: ${SPRING_DATA_REDIS_PORT:6379}
+      password: ENC(OcZCGQWaqFnH4Geb90Fsaz7Sp/7CvNhL7x396Q+DAYAmXhctQymT+BDvoou41qwVU0qZnwOHD3ERRN9xnu6iKw==)
   rabbitmq:
-    host: ${RABBITMQ_HOST}
-    port: ${RABBITMQ_PORT}
-    username: ${RABBITMQ_USER}
-    password: ${RABBITMQ_PASSWORD}
+    host: ${RABBITMQ_HOST:localhost}
+    port: ${RABBITMQ_PORT:5672}
+    username: ${RABBITMQ_USER:guest}
+    password: ENC(S8SBrfbfI+IOmF1mNDogY0njndh2dTNXqyj8X3W4X1GnANK6frSYe4T8bjycKx/qEbmBYJa7B349UjrhFkK0OQ==)
+    publisher-confirm-type: correlated
+    publisher-returns: true
+    listener:
+      simple:
+        acknowledge-mode: auto
+        prefetch: 10
+        retry:
+          enabled: true
+          max-attempts: 3
+          initial-interval: 2000
+          multiplier: 2
+          max-interval: 10000
   security:
     oauth2:
       resourceserver:
         jwt:
-          # IAM 身份域 issuer，必须带 /realms/{realmKey} 前缀，由部署环境变量注入。
-          # 这里显式留空默认值：缺失时由 PaymentSecurityConfig 抛出可读的
-          # "IAM 资源服务未配置端点" 提示，而不是占位符解析失败的晦涩异常；
-          # 不给真实默认值，避免生产静默连到测试/本地 IAM。
-          issuer-uri: ${IAM_ISSUER_URI:}
+          # 二选一：issuer-uri 启动时拉发现文档（推荐）；JWKS 拉不到会启动失败时改用 jwk-set-uri
+          issuer-uri: ${IAM_ISSUER_URI:https://sso.beenest.club/realms/default}
+          # jwk-set-uri: ${IAM_ISSUER_URI}/oauth2/jwks
+mybatis:
+  mapper-locations: classpath:mapper/**/*.xml
+  configuration:
+    map-underscore-to-camel-case: true
 
+pagehelper:
+  helper-dialect: postgresql
+  reasonable: true
+
+iam:
+  resource-server:
+    enabled: true                 # 本地排障可临时 false，生产必须 true
+    # 本服务自己的受众,对应 IAM 应用门户 payment 应用的「令牌受众」。
+    # 曾误写成 urn:iam:app:drone:等于拿 drone 的受众做准入,payment 自己的受众反而不认,
+    # 还会把"同域任何 drone 令牌都能调支付"变成默认行为
+    audience: ${IAM_AUDIENCE:urn:iam:app:payment}
+    require-application-token: true   # 拒绝 PLATFORM / MACHINE 令牌
+    auto-provision-wallet: true
+    wallet-biz-type: DRONE_ORDER
+    reject-inactive-wallet: true
+
+# 支付配置
 payment:
-  common:
-    sandbox: false
+  wallet:
+    hash-secret: ENC(JIsDD2wieYBFYbWV636XGk9tgYU4IOMwd+udGr9Vhb9Pgyl4BqkeUfSU9ub+JR+8lVYHkX/xP8Yr2KND0juVjrBNbovf3lMUzl3SB8jG3oD1FYDDk0kyA7Y9w7kS6jbszYSc8/IVeRCrlLmVspi965Jw6VHq9kphIbN85KR6ilBrzaW/1+t9GRo0ffc8BwMf)
+  credential:
+    cache-refresh-ms: 60000
   callback:
-    trust-proxy: ${PAYMENT_CALLBACK_TRUST_PROXY:true}
+    allowed-ips: ${CALLBACK_ALLOWED_IPS:}
+    trust-proxy: ${PAYMENT_CALLBACK_TRUST_PROXY:false}
+  wechat:
+    enabled: ${WECHAT_ENABLED:true}
+    app-id: ${WECHAT_APP_ID:}
+    mch-id: ${WECHAT_MCH_ID:}
+    api-v3-key: ENC(C+Pp9c6JZYVWL4eBYsQM/N2LBNGzCvf3cQuqF8LWOm6Cf0JErw0zg3bETd4mu1odVA50F6Sp9/sVs01+iV8iDW8lS5XfIAKVWRve/5Co3wo=)
+    serial-no: ${WECHAT_SERIAL_NO:}
+    private-key-path: ${WECHAT_PRIVATE_KEY_PATH:classpath:cert/apiclient_key.pem}
+    public-key-path: ${WECHAT_PUBLIC_KEY_PATH:classpath:cert/pub_key.pem}
+    public-key-id: ${WECHAT_PUBLIC_KEY_ID:}
+    notify-url: ${WECHAT_NOTIFY_URL:}
+    refund-notify-url: ${WECHAT_REFUND_NOTIFY_URL:}
+  alipay:
+    enabled: ${ALIPAY_ENABLED:true}
+    app-id: ${ALIPAY_APP_ID:}
+    private-key: ${ALIPAY_PRIVATE_KEY:}
+    alipay-public-key: ${ALIPAY_PUBLIC_KEY:}
+    gateway-url: https://openapi.alipay.com/gateway.do
+    sign-type: RSA2
+    charset: UTF-8
+    format: json
+    notify-url: ${ALIPAY_NOTIFY_URL:}
+  douyin:
+    enabled: ${DOUYIN_ENABLED:true}
+    app-id: ${DOUYIN_APP_ID:}
+    app-secret: ${DOUYIN_APP_SECRET:}
+    mch-id: ${DOUYIN_MCH_ID:}
+    payment-key: ${DOUYIN_PAYMENT_KEY:}
+    notify-url: ${DOUYIN_NOTIFY_URL:}
+  payscore:
+    wechat:
+      enabled: ${PAYSCORE_WECHAT_ENABLED:false}
+      service-id: ${PAYSCORE_WECHAT_SERVICE_ID:}
+      app-id: ${WECHAT_APP_ID:}
+      mch-id: ${WECHAT_MCH_ID:}
+      notify-url: ${PAYSCORE_WECHAT_NOTIFY_URL:}
+      complete-notify-url: ${PAYSCORE_WECHAT_COMPLETE_NOTIFY_URL:}
+    alipay:
+      enabled: ${PAYSCORE_ALIPAY_ENABLED:false}
+      product-code: ${PAYSCORE_ALIPAY_PRODUCT_CODE:}
+      app-id: ${ALIPAY_APP_ID:}
+      notify-url: ${PAYSCORE_ALIPAY_NOTIFY_URL:}
+    common:
+      auth-expire-minutes: 30
+      deposit-default-amount: 100000
+      min-credit-score: 600
+  common:
+    order-expire-minutes: 30
+    payment-timeout-seconds: 300
+    callback-retry-times: 3
+    sandbox: false
+    refund-sync-enabled: true
+    refund-sync-delay-ms: 30000
+    refund-sync-initial-delay-ms: 15000
+    refund-sync-batch-size: 20
 
+# 提现配置
+withdraw:
+  wechat:
+    enabled: ${WITHDRAW_WECHAT_ENABLED:false}
+    app-id: ${WECHAT_APP_ID:}
+    mch-id: ${WECHAT_MCH_ID:}
+    api-v3-key: ENC(C+Pp9c6JZYVWL4eBYsQM/N2LBNGzCvf3cQuqF8LWOm6Cf0JErw0zg3bETd4mu1odVA50F6Sp9/sVs01+iV8iDW8lS5XfIAKVWRve/5Co3wo=)
+    serial-no: ${WECHAT_SERIAL_NO:}
+    private-key-path: ${WECHAT_PRIVATE_KEY_PATH:classpath:cert/apiclient_key.pem}
+    fee-amount: 200
+    min-amount: 10000
+    max-amount: 5000000
+    transfer-scene-id: "1000"
+    daily-total-limit: 10000000
+    daily-user-limit: 2000000
+    daily-count-limit: 3
+    hourly-count-limit: 1
+  alipay:
+    enabled: ${WITHDRAW_ALIPAY_ENABLED:false}
+    app-id: ${ALIPAY_APP_ID:}
+    private-key: ${ALIPAY_PRIVATE_KEY:}
+    alipay-public-key: ${ALIPAY_PUBLIC_KEY:}
+    fee-amount: 200
+    min-amount: 10000
+    max-amount: 5000000
+    daily-total-limit: 10000000
+    daily-user-limit: 2000000
+  douyin:
+    enabled: ${WITHDRAW_DOUYIN_ENABLED:false}
+    app-id: ${DOUYIN_APP_ID:}
+    app-secret: ${DOUYIN_APP_SECRET:}
+    merchant-id: ${DOUYIN_MCH_ID:}
+    fee-amount: 200
+    min-amount: 10000
+    max-amount: 5000000
+    daily-total-limit: 10000000
+    daily-user-limit: 2000000
+
+# 日志
 logging:
   level:
     club.beenest.payment: INFO
-    club.beenest.payment.mapper: INFO
+    club.beenest.payment.mapper: DEBUG
 
+# Swagger
 springdoc:
   api-docs:
     enabled: false
+    path: /v3/api-docs
   swagger-ui:
     enabled: false
+    path: /swagger-ui.html

@@ -100,7 +100,7 @@ public class PaymentMqConfig {
      * @param baseRoutingKey 基础路由键（如 payment.order.completed）
      * @param exchange       Topic Exchange
      * @param dlxExchange    DLX Exchange
-     * @return 声明对象列表（DLQ + Queue + 2 Binding）
+     * @return 声明对象列表（DLQ、业务队列及绑定；出站事件额外包含死信告警队列）
      */
     private List<Declarable> declareTenantQueue(String appId, String baseRoutingKey,
                                                  TopicExchange exchange, DirectExchange dlxExchange) {
@@ -131,7 +131,15 @@ public class PaymentMqConfig {
         // 绑定：DLQ ← DLX Exchange ← DLX 路由键
         Binding dlqBinding = BindingBuilder.bind(dlq).to(dlxExchange).with(dlxRoutingKey);
 
-        return List.of(dlq, queue, binding, dlqBinding);
+        List<Declarable> declarables = new ArrayList<>(List.of(dlq, queue, binding, dlqBinding));
+        // 出站事件额外声明死信告警队列：业务侧只消费告警副本，DLQ 重试由支付中台独占
+        if (!PaymentMqConstants.RK_WALLET_CREDIT.equals(baseRoutingKey)) {
+            Queue dlqMonitorQueue = QueueBuilder.durable(queueName + ".monitor").build();
+            Binding dlqMonitorBinding = BindingBuilder.bind(dlqMonitorQueue).to(dlxExchange).with(dlxRoutingKey);
+            declarables.add(dlqMonitorQueue);
+            declarables.add(dlqMonitorBinding);
+        }
+        return declarables;
     }
 
     /**

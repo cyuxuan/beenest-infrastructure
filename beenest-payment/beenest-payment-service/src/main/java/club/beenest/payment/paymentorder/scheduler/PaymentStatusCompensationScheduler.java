@@ -17,22 +17,13 @@ import java.util.List;
 /**
  * 支付状态补偿调度器
  *
- * <p>扫描"已支付但业务系统可能未确认"的订单，重新写入 Outbox 消息，
- * 确保业务系统最终一定能收到支付成功通知。</p>
+ * <p>扫描已支付但可能未成功生成 Outbox 的订单，重新写入 Outbox 消息；
+ * 正常路径的消息投递、DLQ 重试与业务侧状态补偿分别负责送达和业务确认。</p>
  *
  * <h3>补偿场景：</h3>
  * <ol>
- *   <li>Outbox Scheduler 发送 MQ 后，MQ 投递到业务系统失败（如队列满、网络分区）</li>
- *   <li>业务系统消费 MQ 后处理失败且未重试成功</li>
- *   <li>Outbox 消息因超过 maxRetry 被标记为 FAILED</li>
- *   <li>极端情况：Outbox 写入后数据库崩溃，Outbox 记录丢失</li>
- * </ol>
- *
- * <h3>工作原理：</h3>
- * <ol>
- *   <li>查询 {@code ds_payment_order} 中 {@code status = 'PAID'} 且更新时间超过 10 分钟的订单</li>
- *   <li>对每笔订单检查 Outbox 中是否已有成功发送记录</li>
- *   <li>如果没有，重新写入 Outbox 消息</li>
+ *   <li>Outbox 写入后数据库异常导致记录缺失</li>
+ *   <li>Outbox 消息因超过 maxRetry 被标记为 FAILED 且后续未成功投递</li>
  * </ol>
  *
  * <h3>幂等性：</h3>

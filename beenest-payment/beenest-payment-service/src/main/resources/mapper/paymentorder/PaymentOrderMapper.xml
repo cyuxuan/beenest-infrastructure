@@ -342,4 +342,16 @@
         ORDER BY update_time ASC
         LIMIT #{limit}
     </select>
+
+    <!-- 待支付订单主动查单：按主键游标轮转，避免老订单长期占位导致新订单饥饿 -->
+    <select id="selectPendingOrdersForQuery" resultMap="BaseResultMap">
+        SELECT <include refid="Base_Column_List"/>
+        FROM ds_payment_order
+        WHERE status = 'PENDING'
+          AND create_time &lt;= #{createdBefore}
+          AND expire_time &gt; #{expireAfter}
+          AND id &gt; #{afterId}
+        ORDER BY id ASC
+        LIMIT #{limit}
+    </select>
 </mapper>

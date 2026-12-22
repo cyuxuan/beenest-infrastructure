@@ -25,9 +25,9 @@ public interface OutboxMessageMapper {
     List<OutboxMessage> selectPendingForRetry(@Param("limit") int limit);
 
     /**
-     * 检查指定 routingKey 和订单号是否已有成功发送的 Outbox 记录
+     * 检查指定 routingKey 和订单号是否已有成功投递的 Outbox 记录
      *
-     * <p>用于补偿调度器判断业务系统是否已确认收到支付成功通知。</p>
+     * <p>仅表示消息已投递到 MQ，不代表业务消费成功；业务状态以业务侧补偿为准。</p>
      *
      * @param routingKey 路由键（如 payment.order.completed）
      * @param orderNo 支付订单号（从 payload 中匹配）

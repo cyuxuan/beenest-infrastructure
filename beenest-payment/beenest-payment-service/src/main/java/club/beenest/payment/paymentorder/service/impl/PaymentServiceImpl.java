@@ -4,7 +4,6 @@ import club.beenest.payment.common.annotation.LogAudit;
 import club.beenest.payment.common.constant.PaymentRedisKeyConstants;
 import club.beenest.payment.common.utils.AuthUtils;
 import club.beenest.payment.common.utils.PhoneNumbers;
-import club.beenest.payment.shared.scheduler.OutboxMessageScheduler;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import club.beenest.payment.shared.constant.BizTypeConstants;
 import club.beenest.payment.shared.constant.PaymentConstants;
@@ -61,6 +60,7 @@ import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
 /**
@@ -533,9 +533,14 @@ public class PaymentServiceImpl implements IPaymentService {
                     .setBizNo(paymentOrder.getBizNo());
 
             // 4. 对待支付订单主动向支付渠道补偿查询，兜住回调丢失场景
-            //    第三方网络调用在事务外执行，避免长时间持有数据库连接
-            if (paymentOrder.isPending()) {
+            //    同一订单 1 秒内只查一次渠道，避免前端高频轮询打爆渠道接口
+            if (paymentOrder.isPending() && acquirePlatformQueryThrottle(orderNo)) {
                 queryPlatformStatusSafely(paymentOrder);
+                paymentOrder = paymentOrderMapper.selectByOrderNo(orderNo);
+                result.setStatus(paymentOrder.getStatus());
+                result.setPaidTime(paymentOrder.getPaidTime());
+            } else if (paymentOrder.isPending()) {
+                // 本轮被限流但其他请求可能已完成同步，返回最新本地状态
                 paymentOrder = paymentOrderMapper.selectByOrderNo(orderNo);
                 result.setStatus(paymentOrder.getStatus());
                 result.setPaidTime(paymentOrder.getPaidTime());
@@ -550,6 +555,22 @@ public class PaymentServiceImpl implements IPaymentService {
         } catch (Exception e) {
             log.error("查询订单支付状态失败 - orderNo: {}, error: {}", orderNo, e.getMessage(), e);
             throw new BusinessException("查询订单支付状态失败：" + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 支付渠道主动查单限流，同一订单 1 秒内只允许一次。
+     * Redis 异常时放行，查询失败本身由上层降级处理。
+     */
+    private boolean acquirePlatformQueryThrottle(String orderNo) {
+        try {
+            Boolean acquired = stringRedisTemplate.opsForValue().setIfAbsent(
+                    PaymentRedisKeyConstants.buildPaymentQueryThrottleKey(orderNo),
+                    "1", Duration.ofSeconds(1));
+            return Boolean.TRUE.equals(acquired);
+        } catch (Exception e) {
+            log.warn("支付渠道查单限流检查失败，放行本次查询: orderNo={}, error={}", orderNo, e.getMessage());
+            return true;
         }
     }
 
@@ -611,8 +632,8 @@ public class PaymentServiceImpl implements IPaymentService {
                 throw new IllegalArgumentException("订单号不能为空");
             }
 
-            // 2. 查询订单
-            PaymentOrder paymentOrder = paymentOrderMapper.selectByOrderNo(orderNo);
+            // 2. 查询订单并加行锁，避免与支付回调/过期并发覆盖状态
+            PaymentOrder paymentOrder = paymentOrderMapper.selectByOrderNoForUpdate(orderNo);
             if (paymentOrder == null) {
                 throw new IllegalArgumentException("订单不存在");
             }
@@ -622,8 +643,13 @@ public class PaymentServiceImpl implements IPaymentService {
                 throw new IllegalArgumentException("无权操作该订单");
             }
 
-            // 4. 检查订单状态
-            if (!paymentOrder.canCancel()) {
+            // 4. 已取消/已过期视为幂等成功；其他非待支付状态拒绝
+            PaymentOrderStatus status = paymentOrder.getStatusEnum();
+            if (status == PaymentOrderStatus.CANCELLED || status == PaymentOrderStatus.EXPIRED) {
+                log.info("订单已关闭，按幂等成功处理 - orderNo: {}, status: {}", orderNo, paymentOrder.getStatus());
+                return true;
+            }
+            if (status != PaymentOrderStatus.PENDING || !paymentOrder.canCancel()) {
                 throw new IllegalArgumentException("订单状态不允许取消");
             }
 
@@ -659,20 +685,28 @@ public class PaymentServiceImpl implements IPaymentService {
     /**
      * 创建订单支付（直接支付模式）
      * 通用化改造：不查询任何业务实体，金额由调用方传入
+     *
+     * <p>数据库操作走短事务，微信预下单、渠道查单等网络调用在事务外执行，
+     * 避免长时间持有订单行锁和数据库连接。</p>
      */
     @Override
-    @Transactional(rollbackFor = Exception.class)
     @LogAudit(module = "客户支付", operation = "创建订单支付")
     public OrderPaymentResultDTO createOrderPayment(String customerNo, OrderPaymentRequestDTO request) {
         log.info("创建订单支付 - customerNo: {}, bizNo: {}, amount: {}, payType: {}, paymentMethod: {}",
                 customerNo, request.getBizNo(), request.getAmount(), request.getPayType(), request.getDefaultPaymentMethod());
 
+        String bizNo = request.getBizNo();
+        String lockKey = PaymentRedisKeyConstants.buildLockKey("order-payment:" + bizNo);
+        String lockValue = UUID.randomUUID().toString();
+        boolean locked = acquireOrderPaymentLock(lockKey, lockValue);
+        if (!locked) {
+            throw new BusinessException(409, "支付处理中，请稍后重试");
+        }
         try {
             validateOrderPaymentRequest(customerNo, request);
 
             String backendPlatform = request.getBackendPlatform();
             String paymentMethod = request.getDefaultPaymentMethod();
-            String bizNo = request.getBizNo();
             String openid = resolveWechatOpenid(customerNo, request.getOpenid(), backendPlatform, paymentMethod);
 
             // 金额计算：调用方传入amount（最终支付金额），originalAmount/discountAmount用于展示
@@ -689,15 +723,15 @@ public class PaymentServiceImpl implements IPaymentService {
 
             validatePaymentAmount(finalAmount, request.getAmount());
 
-            // 检查是否有待支付订单（加行锁防止并发创建多笔支付）
-            PaymentOrder latestPending = paymentOrderMapper.selectLatestPendingByBizNoForUpdate(bizNo);
-            if (latestPending != null && latestPending.canPay()) {
-                return handleExistingPendingOrder(latestPending, backendPlatform, paymentMethod,
+            NewOrderParams params = new NewOrderParams(customerNo, bizNo, request.getBizType(), backendPlatform,
+                    paymentMethod, finalAmount, baseAmount, discountAmount, discountResult.userCouponNo(), openid);
+            PendingPaymentLookup lookup = self.findOrCreatePendingPayment(params);
+
+            if (lookup.existing()) {
+                return handleExistingPendingOrder(lookup.order(), backendPlatform, paymentMethod,
                         finalAmount, baseAmount, discountAmount, bizNo);
             }
-
-            return createNewOrderPayment(new NewOrderParams(customerNo, bizNo, request.getBizType(), backendPlatform, paymentMethod,
-                    finalAmount, baseAmount, discountAmount, discountResult.userCouponNo(), openid));
+            return createNewOrderPaymentOutsideTx(params, lookup.order());
 
         } catch (IllegalArgumentException e) {
             log.warn("创建订单支付参数错误 - customerNo: {}, error: {}", customerNo, e.getMessage());
@@ -705,6 +739,141 @@ public class PaymentServiceImpl implements IPaymentService {
         } catch (Exception e) {
             log.error("创建订单支付失败 - customerNo: {}, error: {}", customerNo, e.getMessage(), e);
             throw new BusinessException("创建订单支付失败：" + e.getMessage(), e);
+        } finally {
+            releaseOrderPaymentLock(lockKey, lockValue);
+        }
+    }
+
+    /**
+     * 查锁期间可能已存在的支付单或创建新的待支付单（短事务）。
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public PendingPaymentLookup findOrCreatePendingPayment(NewOrderParams p) {
+        PaymentOrder latestPending = paymentOrderMapper.selectLatestPendingByBizNoForUpdate(p.bizNo());
+        if (latestPending != null && latestPending.canPay()) {
+            validateExistingPendingCompatibility(latestPending, p.backendPlatform(), p.paymentMethod(), p.finalAmount());
+            return new PendingPaymentLookup(latestPending, true);
+        }
+        return new PendingPaymentLookup(insertPendingPaymentOrder(p), false);
+    }
+
+    private PaymentOrder insertPendingPaymentOrder(NewOrderParams p) {
+        String walletBizType = p.bizType() != null ? p.bizType() : BizTypeConstants.DRONE_ORDER;
+        Wallet wallet = walletService.getWallet(p.customerNo(), walletBizType);
+        String walletNo = wallet != null ? wallet.getWalletNo() : "";
+
+        String orderNo = generateUniqueOrderNo();
+        LocalDateTime now = LocalDateTime.now();
+        int expireMinutes = paymentConfig.getCommon().getOrderExpireMinutes();
+        LocalDateTime expireTime = now.plusMinutes(expireMinutes);
+
+        PaymentOrder paymentOrder = new PaymentOrder();
+        paymentOrder.setOrderNo(orderNo);
+        paymentOrder.setCustomerNo(p.customerNo());
+        paymentOrder.setWalletNo(walletNo);
+        paymentOrder.setAmount(p.finalAmount());
+        paymentOrder.setPlatform(p.backendPlatform());
+        paymentOrder.setPaymentMethod(p.paymentMethod());
+        paymentOrder.setStatusEnum(PaymentOrderStatus.PENDING);
+        paymentOrder.setExpireTime(expireTime);
+        paymentOrder.setNotifyUrl(getNotifyUrl(p.backendPlatform()));
+        paymentOrder.setBizNo(p.bizNo());
+        paymentOrder.setBizType(walletBizType);
+        paymentOrder.setAppId(BizTypeConstants.deriveAppId(walletBizType));
+        paymentOrder.setExt(buildPaymentOrderExt(p.openid()));
+        paymentOrder.setRemark(buildBizOrderRemark(p.bizNo()));
+        paymentOrder.setCreateTime(now);
+        paymentOrder.setUpdateTime(now);
+
+        int insertResult = paymentOrderMapper.insert(paymentOrder);
+        if (insertResult != 1) {
+            throw new BusinessException("创建支付订单失败");
+        }
+
+        String expireKey = PaymentRedisKeyConstants.buildPaymentOrderExpireKey(orderNo);
+        stringRedisTemplate.opsForValue().set(expireKey, orderNo, Duration.ofMinutes(expireMinutes));
+        log.info("设置支付订单过期Key - orderNo: {}, expireMinutes: {}", orderNo, expireMinutes);
+        return paymentOrder;
+    }
+
+    private OrderPaymentResultDTO createNewOrderPaymentOutsideTx(NewOrderParams p, PaymentOrder paymentOrder) {
+        PaymentStrategy paymentStrategy = paymentStrategyFactory.getStrategy(p.backendPlatform());
+        Map<String, Object> paymentParams;
+        try {
+            paymentParams = paymentStrategy.createPayment(paymentOrder);
+            savePaymentParamsSafely(paymentOrder, paymentParams);
+        } catch (Exception e) {
+            cleanupFailedNewPayment(paymentOrder, paymentStrategy);
+            throw new BusinessException("创建支付订单失败：" + e.getMessage(), e);
+        }
+
+        log.info("订单支付创建完成 - orderNo: {}, bizNo: {}", paymentOrder.getOrderNo(), p.bizNo());
+        return buildOrderPaymentResult(new OrderPaymentResultParams(paymentOrder.getOrderNo(), p.bizNo(),
+                p.finalAmount(), p.baseAmount(), p.discountAmount(),
+                p.backendPlatform(), paymentOrder.getPaymentMethod(), paymentStrategy.getPlatformName(),
+                paymentOrder.getExpireTime(), paymentParams));
+    }
+
+    /**
+     * 新支付单未拿到支付参数时关闭本地单并尽量关闭渠道单，避免残留待支付占用额度。
+     */
+    private void cleanupFailedNewPayment(PaymentOrder paymentOrder, PaymentStrategy strategy) {
+        try {
+            strategy.cancelPayment(paymentOrder);
+        } catch (Exception e) {
+            log.warn("关闭渠道支付单失败: orderNo={}, error={}", paymentOrder.getOrderNo(), e.getMessage());
+        }
+        try {
+            self.cancelPendingPaymentOrder(paymentOrder.getOrderNo());
+        } catch (Exception e) {
+            log.warn("关闭本地待支付单失败: orderNo={}, error={}", paymentOrder.getOrderNo(), e.getMessage());
+        }
+    }
+
+    @Transactional(rollbackFor = Exception.class)
+    public void cancelPendingPaymentOrder(String orderNo) {
+        int updated = paymentOrderMapper.updateStatusIfCurrentStatus(
+                orderNo,
+                PaymentOrderStatus.PENDING.getCode(),
+                PaymentOrderStatus.CANCELLED.getCode(),
+                null, null);
+        if (updated == 1) {
+            log.info("创建支付失败后关闭待支付单 - orderNo: {}", orderNo);
+        }
+    }
+
+    private boolean acquireOrderPaymentLock(String lockKey, String lockValue) {
+        try {
+            return Boolean.TRUE.equals(stringRedisTemplate.opsForValue()
+                    .setIfAbsent(lockKey, lockValue, Duration.ofSeconds(20)));
+        } catch (Exception e) {
+            log.warn("创建支付锁检查失败，放行本次请求: lockKey={}, error={}", lockKey, e.getMessage());
+            return true;
+        }
+    }
+
+    private void releaseOrderPaymentLock(String lockKey, String lockValue) {
+        try {
+            String current = stringRedisTemplate.opsForValue().get(lockKey);
+            if (lockValue.equals(current)) {
+                stringRedisTemplate.delete(lockKey);
+            }
+        } catch (Exception e) {
+            log.warn("释放创建支付锁失败: lockKey={}, error={}", lockKey, e.getMessage());
+        }
+    }
+
+    private void validateExistingPendingCompatibility(PaymentOrder existingOrder, String backendPlatform,
+                                                       String paymentMethod, Long finalAmount) {
+        String existingPlatform = existingOrder.getPlatform();
+        if (!backendPlatform.equalsIgnoreCase(existingPlatform)) {
+            throw new IllegalArgumentException("存在待支付订单（支付方式不一致），请继续支付或先取消后重试");
+        }
+        if (StringUtils.hasText(paymentMethod) && !paymentMethod.equalsIgnoreCase(existingOrder.getPaymentMethod())) {
+            throw new IllegalArgumentException("存在待支付订单（支付渠道不一致），请继续支付或先取消后重试");
+        }
+        if (!finalAmount.equals(existingOrder.getAmount())) {
+            throw new IllegalArgumentException("存在待支付订单（金额不一致），请继续支付或先取消后重试");
         }
     }
 
@@ -787,16 +956,6 @@ public class PaymentServiceImpl implements IPaymentService {
             String paymentMethod, Long finalAmount, Long baseAmount, Long discountAmount, String bizNo) {
         String existingPlatform = existingOrder.getPlatform();
 
-        if (!backendPlatform.equalsIgnoreCase(existingPlatform)) {
-            throw new IllegalArgumentException("存在待支付订单（支付方式不一致），请继续支付或先取消后重试");
-        }
-        if (StringUtils.hasText(paymentMethod) && !paymentMethod.equalsIgnoreCase(existingOrder.getPaymentMethod())) {
-            throw new IllegalArgumentException("存在待支付订单（支付渠道不一致），请继续支付或先取消后重试");
-        }
-        if (!finalAmount.equals(existingOrder.getAmount())) {
-            throw new IllegalArgumentException("存在待支付订单（金额不一致），请继续支付或先取消后重试");
-        }
-
         // 预查第三方支付状态，防止复用已实际支付的订单导致重复支付
         try {
             PaymentStrategy preCheckStrategy = paymentStrategyFactory.getStrategy(existingPlatform);
@@ -846,65 +1005,12 @@ public class PaymentServiceImpl implements IPaymentService {
     }
 
     /** 创建新订单的参数封装 */
-    private record NewOrderParams(String customerNo, String bizNo, String bizType,
-                                   String backendPlatform, String paymentMethod, Long finalAmount,
-                                   Long baseAmount, Long discountAmount, String usedCouponNo, String openid) {}
+    public record NewOrderParams(String customerNo, String bizNo, String bizType,
+                                 String backendPlatform, String paymentMethod, Long finalAmount,
+                                 Long baseAmount, Long discountAmount, String usedCouponNo, String openid) {}
 
-    private OrderPaymentResultDTO createNewOrderPayment(NewOrderParams p) {
-        String customerNo = p.customerNo();
-        String bizNo = p.bizNo();
-        String bizType = p.bizType();
-        String backendPlatform = p.backendPlatform();
-        String paymentMethod = p.paymentMethod();
-        Long finalAmount = p.finalAmount();
-        Long baseAmount = p.baseAmount();
-        Long discountAmount = p.discountAmount();
-        String openid = p.openid();
-        String walletBizType = bizType != null ? bizType : BizTypeConstants.DRONE_ORDER;
-        Wallet wallet = walletService.getWallet(customerNo, walletBizType);
-        String walletNo = wallet != null ? wallet.getWalletNo() : "";
-
-        String orderNo = generateUniqueOrderNo();
-        LocalDateTime now = LocalDateTime.now();
-        int expireMinutes = paymentConfig.getCommon().getOrderExpireMinutes();
-        LocalDateTime expireTime = now.plusMinutes(expireMinutes);
-
-        PaymentOrder paymentOrder = new PaymentOrder();
-        paymentOrder.setOrderNo(orderNo);
-        paymentOrder.setCustomerNo(customerNo);
-        paymentOrder.setWalletNo(walletNo);
-        paymentOrder.setAmount(finalAmount);
-        paymentOrder.setPlatform(backendPlatform);
-        paymentOrder.setPaymentMethod(paymentMethod);
-        paymentOrder.setStatusEnum(PaymentOrderStatus.PENDING);
-        paymentOrder.setExpireTime(expireTime);
-        paymentOrder.setNotifyUrl(getNotifyUrl(backendPlatform));
-        paymentOrder.setBizNo(bizNo);
-        paymentOrder.setBizType(walletBizType);
-        paymentOrder.setAppId(BizTypeConstants.deriveAppId(walletBizType));
-        paymentOrder.setExt(buildPaymentOrderExt(openid));
-        paymentOrder.setRemark(buildBizOrderRemark(bizNo));
-        paymentOrder.setCreateTime(now);
-        paymentOrder.setUpdateTime(now);
-
-        int insertResult = paymentOrderMapper.insert(paymentOrder);
-        if (insertResult != 1) {
-            throw new BusinessException("创建支付订单失败");
-        }
-
-        String expireKey = PaymentRedisKeyConstants.buildPaymentOrderExpireKey(orderNo);
-        stringRedisTemplate.opsForValue().set(expireKey, orderNo, Duration.ofMinutes(expireMinutes));
-        log.info("设置支付订单过期Key - orderNo: {}, expireMinutes: {}", orderNo, expireMinutes);
-
-        PaymentStrategy paymentStrategy = paymentStrategyFactory.getStrategy(backendPlatform);
-        Map<String, Object> paymentParams = paymentStrategy.createPayment(paymentOrder);
-        savePaymentParamsSafely(paymentOrder, paymentParams);
-
-        log.info("订单支付创建完成 - orderNo: {}, bizNo: {}", orderNo, bizNo);
-        return buildOrderPaymentResult(new OrderPaymentResultParams(orderNo, bizNo, finalAmount, baseAmount, discountAmount,
-                backendPlatform, paymentOrder.getPaymentMethod(), paymentStrategy.getPlatformName(),
-                paymentOrder.getExpireTime(), paymentParams));
-    }
+    /** 待支付单查找结果 */
+    public record PendingPaymentLookup(PaymentOrder order, boolean existing) {}
 
     /**
      * 构建支付订单扩展字段。
@@ -957,12 +1063,8 @@ public class PaymentServiceImpl implements IPaymentService {
     /**
      * 标记业务订单支付成功，写入 Outbox 消息。
      *
-     * <p><b>安全关键</b>：使用事务内 Outbox 直写代替 afterCommit + MQ 直发。
-     * 原方案在事务提交后异步发送 MQ，如果 MQ 不可用则消息丢失，
-     * 导致业务订单永远不知道支付已成功。</p>
-     *
-     * <p>新方案在同一个 {@code @Transactional} 事务内写入 Outbox 表，
-     * 由 {@link OutboxMessageScheduler} 补偿发送，保证消息最终一定送达。</p>
+     * <p>事务内写入 Outbox 与支付状态更新原子提交，事务提交后立即异步投递 MQ；
+     * 投递失败由定时任务补偿重发，保证消息最终送达。</p>
      */
     private void markBizOrderPaymentSuccess(PaymentOrder paymentOrder) {
         String bizNo = extractBizNoFromPaymentOrder(paymentOrder);

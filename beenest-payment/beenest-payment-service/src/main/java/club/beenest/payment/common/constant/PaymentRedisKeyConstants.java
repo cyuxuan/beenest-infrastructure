@@ -27,6 +27,21 @@ public final class PaymentRedisKeyConstants {
         return PAYMENT_ORDER_EXPIRE_PREFIX + orderNo;
     }
 
+    // ==================== 支付渠道查单限流 ====================
+
+    /** 状态查询触发的渠道查单限流前缀（同一订单 1 秒内只查一次渠道） */
+    public static final String PAYMENT_QUERY_THROTTLE_PREFIX = "payment:query:throttle:";
+    /** 后台待支付订单主动查单认领前缀 */
+    public static final String PAYMENT_PENDING_QUERY_CLAIM_PREFIX = "payment:query:pending:claim:";
+
+    public static String buildPaymentQueryThrottleKey(String orderNo) {
+        return PAYMENT_QUERY_THROTTLE_PREFIX + orderNo;
+    }
+
+    public static String buildPendingQueryClaimKey(String orderNo) {
+        return PAYMENT_PENDING_QUERY_CLAIM_PREFIX + orderNo;
+    }
+
     // ==================== 分布式锁 ====================
 
     public static final String LOCK_PREFIX = "lock:";

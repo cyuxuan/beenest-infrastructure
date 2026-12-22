@@ -6,46 +6,61 @@ import club.beenest.payment.paymentorder.mq.PaymentOrderCompletedMessage;
 import club.beenest.payment.paymentorder.mq.RefundCompletedMessage;
 import club.beenest.payment.wallet.mq.BalanceChangedMessage;
 import club.beenest.payment.withdraw.mq.WithdrawCompletedMessage;
+import club.beenest.payment.common.exception.BusinessException;
+import club.beenest.payment.common.utils.TransactionSynchronizationUtils;
 import club.beenest.payment.shared.constant.BizTypeConstants;
 import club.beenest.payment.shared.mapper.OutboxMessageMapper;
 import club.beenest.payment.shared.domain.entity.OutboxMessage;
 import club.beenest.payment.shared.service.AppCredentialService;
+import club.beenest.payment.shared.service.OutboxMessageDispatcher;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.amqp.rabbit.core.RabbitTemplate;
+import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.stereotype.Component;
 
 import java.time.LocalDateTime;
 import java.util.UUID;
+import java.util.concurrent.Executor;
 
 /**
  * 支付事件消息生产者
  * 支付中台通过此生产者发送消息到主业务服务
  *
- * <p>采用 Outbox 模式保证消息最终一致性：
- * <ol>
- *   <li>先尝试直接发送 MQ 消息</li>
- *   <li>发送失败时写入 outbox 表，由定时任务补偿重发</li>
- * </ol>
- *
+ * <p>支付事件统一写入 Outbox：事务提交后立即异步投递 MQ，失败由定时任务补偿重发，
+ * 保证消息最终一致性。</p>
  * <p>多租户隔离：路由键带 appId 后缀，消息路由到租户专属队列。</p>
  *
  * @author System
  */
 @Slf4j
 @Component
-@RequiredArgsConstructor
 public class PaymentEventProducer {
 
     /** Outbox 直写时的错误信息描述 */
-    private static final String OUTBOX_DIRECT_WRITE_MSG = "事务内Outbox直写，等待Scheduler补偿发送";
+    private static final String OUTBOX_DIRECT_WRITE_MSG = "事务内写入Outbox，提交后即时投递";
 
     private final RabbitTemplate rabbitTemplate;
     private final OutboxMessageMapper outboxMessageMapper;
     private final ObjectMapper objectMapper;
     private final AppCredentialService appCredentialService;
+    private final OutboxMessageDispatcher outboxMessageDispatcher;
+    private final Executor outboxDispatchExecutor;
+
+    public PaymentEventProducer(RabbitTemplate rabbitTemplate,
+                                OutboxMessageMapper outboxMessageMapper,
+                                ObjectMapper objectMapper,
+                                AppCredentialService appCredentialService,
+                                OutboxMessageDispatcher outboxMessageDispatcher,
+                                @Qualifier("outboxDispatchExecutor") Executor outboxDispatchExecutor) {
+        this.rabbitTemplate = rabbitTemplate;
+        this.outboxMessageMapper = outboxMessageMapper;
+        this.objectMapper = objectMapper;
+        this.appCredentialService = appCredentialService;
+        this.outboxMessageDispatcher = outboxMessageDispatcher;
+        this.outboxDispatchExecutor = outboxDispatchExecutor;
+    }
 
     /**
      * 发送支付订单完成消息
@@ -112,10 +127,7 @@ public class PaymentEventProducer {
     }
 
     /**
-     * 事务内直接写入 Outbox：余额变动消息
-     *
-     * <p><b>安全关键</b>：替代 afterCommit + MQ 直发，保证消息不丢失。
-     * 由 {@link club.beenest.payment.shared.scheduler.OutboxMessageScheduler} 补偿发送。</p>
+     * 事务内写入 Outbox：余额变动消息，提交后立即异步投递，失败由定时任务补偿。
      */
     public void sendBalanceChangedToOutbox(BalanceChangedMessage message) {
         message.setMessageId(generateMessageId("BALANCE-CHANGE"));
@@ -152,13 +164,10 @@ public class PaymentEventProducer {
     // ==================== 事务内 Outbox 直写方法 ====================
 
     /**
-     * 事务内直接写入 Outbox：支付订单完成消息
+     * 事务内写入 Outbox：支付订单完成消息。
+     * 提交后立即异步投递 MQ，投递失败由定时任务补偿重发。
      *
-     * <p>与 {@link #sendOrderCompleted} 不同，此方法不尝试 MQ 直发，
-     * 而是直接写入 Outbox 表，由 {@link club.beenest.payment.shared.scheduler.OutboxMessageScheduler} 补偿发送。</p>
-     *
-     * <p><b>安全关键</b>：此方法必须在 {@code @Transactional} 事务内调用，
-     * 确保 Outbox 写入与业务数据更新在同一事务中原子提交。</p>
+     * <p>必须在 {@code @Transactional} 事务内调用，确保 Outbox 写入与业务数据更新原子提交。</p>
      */
     public void sendOrderCompletedToOutbox(PaymentOrderCompletedMessage message) {
         message.setMessageId(generateMessageId("ORDER-COMPLETE"));
@@ -251,10 +260,9 @@ public class PaymentEventProducer {
     // ==================== 内部方法 ====================
 
     /**
-     * 写入 outbox 表，由定时任务补偿发送
+     * 写入 outbox 表：事务内保证原子性，事务提交后立即异步投递一次，失败由定时任务兜底重试。
      *
-     * @param baseRoutingKey 基础路由键（不含租户后缀，存入 outbox 后由 Scheduler 拼接）
-     * @param appId          业务系统标识
+     * @param baseRoutingKey 基础路由键（不含租户后缀，存入 outbox 后拼接）
      * @param message        消息体
      * @param messageId      消息唯一 ID
      * @param errorMessage   错误信息
@@ -265,19 +273,32 @@ public class PaymentEventProducer {
             OutboxMessage outbox = new OutboxMessage();
             outbox.setMessageId(messageId);
             outbox.setExchange(PaymentMqConstants.PAYMENT_EXCHANGE);
-            // 存储基础路由键，Scheduler 重发时从 payload 提取 appId 拼接租户路由键
+            // 存储基础路由键，投递时从 payload 提取 appId 拼接租户路由键
             outbox.setRoutingKey(baseRoutingKey);
             outbox.setPayload(payload);
             outbox.setStatus("PENDING");
             outbox.setRetryCount(0);
             outbox.setMaxRetry(5);
-            outbox.setNextRetryTime(LocalDateTime.now().plusSeconds(30));
+            // 补偿任务立即可以扫描到；正常路径依赖事务提交后的即时投递
+            outbox.setNextRetryTime(LocalDateTime.now());
             outbox.setErrorMessage(errorMessage != null && errorMessage.length() > 500
                     ? errorMessage.substring(0, 500) : errorMessage);
-            outboxMessageMapper.insert(outbox);
+            int inserted = outboxMessageMapper.insert(outbox);
+            if (inserted != 1) {
+                throw new IllegalStateException("插入 Outbox 行数异常: " + inserted);
+            }
         } catch (Exception ex) {
-            log.error("写入outbox表也失败，消息可能丢失: messageId={}", messageId, ex);
+            log.error("写入 Outbox 表失败，事务回滚等待渠道重试: messageId={}", messageId, ex);
+            throw new BusinessException("写入支付事件 Outbox 失败: " + ex.getMessage(), ex);
         }
+
+        TransactionSynchronizationUtils.afterCommit(() -> {
+            try {
+                outboxDispatchExecutor.execute(() -> outboxMessageDispatcher.dispatchById(messageId));
+            } catch (Exception e) {
+                log.warn("Outbox 即时投递提交失败，等待定时补偿: messageId={}, error={}", messageId, e.getMessage());
+            }
+        });
     }
 
     private String extractMessageId(Object message) {

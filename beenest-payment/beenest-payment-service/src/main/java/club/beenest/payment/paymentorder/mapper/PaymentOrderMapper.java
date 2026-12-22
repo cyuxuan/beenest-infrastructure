@@ -491,4 +491,18 @@ public interface PaymentOrderMapper {
      */
     List<PaymentOrder> selectPaidBeforeTime(@Param("threshold") LocalDateTime threshold,
                                             @Param("limit") Integer limit);
+
+    /**
+     * 按主键游标分批查询需要主动查单的待支付订单。
+     *
+     * @param createdBefore 仅查询创建时间早于该时间的订单，避免查刚创建的订单
+     * @param expireAfter   仅查询尚未过期的订单
+     * @param afterId       上一批最后一条主键，用于轮转扫描避免饥饿
+     * @param limit         单批条数
+     * @return 待支付订单列表，按主键升序
+     */
+    List<PaymentOrder> selectPendingOrdersForQuery(@Param("createdBefore") LocalDateTime createdBefore,
+                                                   @Param("expireAfter") LocalDateTime expireAfter,
+                                                   @Param("afterId") long afterId,
+                                                   @Param("limit") int limit);
 }
